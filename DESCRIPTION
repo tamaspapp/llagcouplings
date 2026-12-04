@@ -1,0 +1,18 @@
+Package: llagcouplings
+Type: Package
+Title: Reliable tuning of unbiased Markov chain Monte Carlo
+Version: 1.0
+Date: 2026-12-04
+Authors@R: person("Tamas P.", "Papp", email = "t.papp@nus.edu.sg", role = c("aut", "cre"))
+Description: Simulation, tuning and truncation-corrected performance estimates for
+        unbiased MCMC based on L-lag coupled chains.
+License: GPL (>= 2)
+Imports: Rcpp (>= 0.11.3), RcppEigen, BH, matrixStats, minpack.lm, fftwtools,
+        ggplot2, ggsurvfit, patchwork
+Suggests: knitr, rmarkdown
+VignetteBuilder: knitr
+LinkingTo: Rcpp, RcppEigen, BH
+RoxygenNote: 7.3.3
+Encoding: UTF-8
+NeedsCompilation: yes
+Depends: R (>= 4.1.0)

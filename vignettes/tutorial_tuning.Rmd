@@ -1,0 +1,185 @@
+---
+title: "Tutorial: tuning and running unbiased MCMC"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteEncoding{UTF-8}
+  %\VignetteIndexEntry{Tutorial: tuning and running unbiased MCMC}
+  %\VignetteEngine{knitr::rmarkdown}
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+```
+
+This tutorial goes through the workflow for estimating an expectation
+with L-lag coupled MCMC:
+
+1.  define the kernels,
+2.  tune the lag `L`, burn-in `B` and horizon `M`,
+3.  run independent replicates of the unbiased estimator,
+4.  optionally, refine the burn-in and check efficiency.
+
+It runs in well under a minute on one core.
+
+```{r}
+library(llagcouplings)
+set.seed(1)
+```
+
+## 1. Setup: define the target and the kernels
+
+As an example, the target is a 10-dimensional Gaussian with correlation
+`0.5^|i-j|`, sampled with the Metropolis-adjusted Langevin algorithm.
+
+```{r}
+d <- 10
+precision <- solve(0.5^abs(outer(1:d, 1:d, "-")))
+
+logpdf_and_grad <- function(x) {
+  grad <- -drop(precision %*% x)
+  list(logpdf = 0.5 * sum(x * grad), grad = grad)
+}
+
+step <- diag(0.7, d) # the proposal covariance is step %*% t(step)
+```
+
+A sampler is described by three functions:
+
+- `rinit()` returns an initial state, a list with at least the element
+  `position`;
+- `single_kernel(state)` returns the next state;
+- `coupled_kernel(state1, state2)` returns `list(state1 = , state2 = )`,
+  where each chain marginally follows `single_kernel`.
+
+The chains are considered to have met when their positions are *exactly*
+equal, so the coupled kernel must make coalesced states bit-wise
+identical.
+
+```{r}
+rinit <- function() list(position = 3 * rnorm(d))
+single_kernel <- function(state) mala.single_kernel(state, logpdf_and_grad, step)
+coupled_kernel <- function(state1, state2) mala.coupled_kernel(state1, state2, logpdf_and_grad, step)
+```
+
+The package also provides kernels for probit regression
+(`albertchib.*`), exact minibatch MCMC for GLMs (`mhss.*`), variable
+selection (`lit.*`) and Dirichlet process mixture models (`dpmm.*`).
+
+The quantity of interest is the expectation of a scalar *test function*,
+here the second moment of the first coordinate (its true value is 1).
+
+```{r}
+test_function <- function(position) position[1]^2
+```
+
+## 2. Tuning
+
+Tune based on the proposed fixed-point solver: update the lag based on a
+Monte Carlo fixed point solver, with `n_reps` replicates per iteration,
+for `n_iter` iterations.
+
+Tuning is cheap and memory lean: it only requires meeting times.
+
+First, we get a sequence of lags using `find_L_fixedpoint()`.
+
+```{r}
+eps_L <- 0.2 # tolerance determining the lag, and the burn-in later on
+
+n_iter <- 10
+n_reps <- 100
+
+sample_tau_single <- function(L) sample_meeting_time(L, rinit, single_kernel, coupled_kernel)$tau
+
+sample_taus <- function(L) replicate(n_reps, sample_tau_single(L)) # These replicates could be run in parallel
+
+tuning <- find_L_fixedpoint(thresh = eps_L / 4, L0 = 1, n_iter = n_iter, sample_taus = sample_taus)
+tuning$Ls # the lag should settle after a few rounds
+```
+
+Then, we post-process this sequence of lags using
+`postprocess_tuning()`, to get our tuning parameters
+`(L, B, T)`=(burn-in, lag, integration time). The first `burnin` values
+of the lags in the tuning sequence `tuning$Ls` are discarded.
+
+The tuning parameters adapt to the cost `rel_cost_Pbar` of a call to the
+coupling kernel, relative to a call to the marginal transition kernel.
+
+```{r}
+
+eps_T <- 0.2 # tolerance determining the length of the time average
+
+params <- postprocess_tuning(tuning, method = "ours", eps_L = eps_L, eps_T = eps_T,
+                             rel_cost_Pbar = 2, burnin = 2)
+str(params)
+```
+
+## 3. Run inference
+
+Sample several independent replicate coupled chains, based on the tuning
+parameters we just set.
+
+```{r}
+# These replicates could be run in parallel
+runs <- replicate(1000, simplify = FALSE,
+  sample_coupled_chains(L = params$L, M = params$M, rinit = rinit,
+                        single_kernel = single_kernel, coupled_kernel = coupled_kernel,
+                        test_function = test_function)) # If `test_function` is left unspecified, the entire MCMC output is returned 
+```
+
+`get_Fts()` computes the single-term estimators for each time and
+replicate, and `get_FBMs()` averages them over `B:M` for every `B` in
+`0:M`.
+
+```{r}
+Fts <- get_Fts(runs)
+FBMs <- get_FBMs(Fts)
+estimates <- FBMs[params$B + 1, ]
+
+c(estimate = mean(estimates), std_error = sd(estimates) / sqrt(length(estimates)))
+```
+
+If `test_function` returns a vector, select one entry when
+post-processing, for example
+`get_Fts(runs, test_function = select_coordinate(2))`.
+
+## 4. Optional: Refine the tuning and diagnose
+
+Post-hoc, we can choose a better `B`. To maintain unbiasedness
+post-selection, `posthoc_B_loo()` uses cross-fitting, choosing `B`for
+each replicate `i` based on all *other* replicates `\i`.
+
+```{r}
+refined <- posthoc_B_loo(runs, M = params$M, rel_cost_Pbar = 2, conf = 0.8)
+
+# The confidence interval treats the replicates as independent
+median(refined$B)
+c(estimate = refined$mean, lower = refined$mean_interval[1], upper = refined$mean_interval[2])
+```
+
+## 5. Optional: Compare with standard MCMC
+
+The inefficiency (variance times expected cost) of the unbiased
+estimator should be compared with the asymptotic variance of the single
+kernel. A ratio close to one means little is lost by debiasing.
+
+```{r}
+chains <- replicate(4, sample_chain(20000, burnin = 1000, rinit, single_kernel, test_function)$xs,
+                    simplify = FALSE)
+asymptotic_variance <- get_asymptotic_variance(chains)$sigma2
+
+c(initial = get_ineff_FBM_ci(runs, M = params$M, B = params$B)$estimate$point,
+  refined = refined$inefficiency) / asymptotic_variance
+```
+
+`get_ineff_FBM_ci()` returns the inefficiency of `FBM` for all `B=0:M`
+with bootstrap intervals.
+
+```{r, fig.width = 6, fig.height = 4}
+curve <- get_ineff_FBM_ci(runs, M = params$M)$estimate
+plot(curve$B, curve$point / asymptotic_variance, type = "l", log = "y",
+     xlab = "Burn-in B", ylab = "Relative inefficiency")
+abline(v = c(params$B, median(refined$B)), lty = c(2, 3))
+```

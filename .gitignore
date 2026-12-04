@@ -1,0 +1,15 @@
+.Rproj.user
+.Rhistory
+.RData
+.DS_Store
+*.o
+*.so
+*.dll
+# generated experiment output
+inst/*/results/*
+!inst/*/results/.gitkeep
+inst/*/figures/*
+!inst/*/figures/.gitkeep
+inst/*.pdf
+# raw data downloaded separately
+inst/tall_data/data/*.arff
